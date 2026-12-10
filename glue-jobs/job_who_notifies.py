@@ -1,22 +1,19 @@
 # Job Glue (Python shell, fora da VPC): produto who_notifies (refined).
 #
-# Pergunta de negócio: qual a proporção de relatos por tipo de notificador, e a
-# gravidade muda conforme quem notifica?
+# Pergunta de negócio: qual a proporção de relatos por tipo de notificador, e a gravidade
+# muda conforme quem notifica?
 #
-# Parâmetro: --fda_date AAAAMMDD (data do lote)
+# Parâmetro: --fda_date AAAAMMDD (data do lote).
 #
-# Regras (decisões do projeto):
-#  - Cada desfecho do caso conta (um caso com 2 desfechos gera 2 contagens).
-#  - Casos sem nenhum desfecho ficam fora.
-#  - occp_cod vazio aparece como "Não informado".
-#  - Uma partição por dia, só com as contagens do dia. O acumulado é calculado na
-#    consulta, somando as contagens (nunca somando proporções).
+# Cada desfecho distinto de um caso conta uma vez; casos sem desfecho ficam fora. Ocupação
+# vazia vira "Não informado". A partição do dia guarda só as contagens do dia, e o acumulado
+# é feito na consulta, somando contagens (nunca proporções).
 #
-# Cada linha: dia · ocupação · desfecho (com nível de gravidade) · número de
-# desfechos · proporção dentro da ocupação no dia · total de casos da ocupação no dia.
+# Cada linha traz o dia, a ocupação, o desfecho com a gravidade, o número de desfechos, a
+# proporção dentro da ocupação no dia e o total de casos da ocupação no dia.
 #
-# Idempotente: sobrescreve só a partição do dia. O reprocessamento de um dia
-# (depois que um código sai da quarentena) é rodar o job de novo com a mesma data.
+# Idempotente: sobrescreve só a partição do dia. O reprocessamento de um dia (depois que um
+# código sai da quarentena) é rodar o job de novo com a mesma data.
 
 import sys
 from datetime import datetime
@@ -33,6 +30,7 @@ REFINED_DB = "faers_refined_db"
 PRODUCT = "who_notifies"
 NOT_INFORMED = "Não informado"
 
+# colunas da saída e seus tipos no catálogo
 OUTPUT_TYPES = {
     "fda_date": "date",
     "occupation_code": "string",
@@ -47,19 +45,21 @@ OUTPUT_TYPES = {
 
 
 def partition_path(bucket, table, fda_date):
+    """Caminho S3 da partição do dia (year=/month=/day=)."""
     return (f"s3://{bucket}/{table}/year={fda_date[:4]}/month={fda_date[4:6]}/"
             f"day={fda_date[6:8]}/")
 
 
 def read_dimension(name):
+    """Lê uma dimensão do refined."""
     return wr.s3.read_parquet(path=f"s3://{REFINED_BUCKET}/{DIMENSION_PREFIX}/{name}/")
 
 
 # ---------- Cálculo (sem acesso à AWS: testável localmente) ----------
 def as_plain_text(df, columns):
-    # O awswrangler lê texto como o tipo "string" do pandas, que não aceita None em
-    # algumas operações (map/where) nas versões do Glue. Converte para texto comum,
-    # com nulos como None.
+    """Converte as colunas para texto comum, com nulos como None."""
+    # o awswrangler lê texto como o tipo "string" do pandas, que não aceita None em algumas
+    # operações (map/where) nas versões do Glue
     df = df.copy()
     for col in columns:
         df[col] = [None if pd.isna(v) else str(v) for v in df[col]]
@@ -67,28 +67,30 @@ def as_plain_text(df, columns):
 
 
 def build_who_notifies(demo, outc, dim_occupation, dim_outcome, fda_date):
+    """Conta os desfechos por ocupação e gravidade no dia e calcula a proporção dentro de cada ocupação."""
     # demo: primaryid, occp_cod · outc: primaryid, outc_cod
     demo = as_plain_text(demo[["primaryid", "occp_cod"]], ["occp_cod"])
     outc = as_plain_text(outc[["primaryid", "outc_cod"]], ["outc_cod"])
     dim_occupation = as_plain_text(dim_occupation, ["occp_cod", "description"])
     dim_outcome = as_plain_text(dim_outcome, ["outc_cod", "description"])
 
-    # Total de casos por ocupação no dia (todos os casos, com ou sem desfecho)
+    # total de casos por ocupação no dia, com ou sem desfecho
     cases_day = (demo.assign(_occ=demo["occp_cod"].fillna("\u0000"))
                  .groupby("_occ")["primaryid"].nunique().rename("occupation_cases_day"))
 
-    # Cada desfecho distinto do caso conta uma vez; casos sem desfecho ficam fora
+    # cada desfecho distinto do caso conta uma vez; casos sem desfecho ficam fora
     pairs = (outc[["primaryid", "outc_cod"]].dropna().drop_duplicates()
              .merge(demo, on="primaryid", how="inner"))
     pairs["_occ"] = pairs["occp_cod"].fillna("\u0000")
 
+    # contagem por ocupação e desfecho, proporção dentro da ocupação e total de casos do dia
     counts = (pairs.groupby(["_occ", "outc_cod"]).size()
               .rename("outcome_reports").reset_index())
     counts["share_in_occupation"] = (
         counts["outcome_reports"] / counts.groupby("_occ")["outcome_reports"].transform("sum"))
     counts = counts.merge(cases_day, left_on="_occ", right_index=True, how="left")
 
-    # Descrições e gravidade vindas das dimensões
+    # descrições e gravidade vindas das dimensões
     occ_desc = dict(zip(dim_occupation["occp_cod"], dim_occupation["description"]))
     out_desc = dict(zip(dim_outcome["outc_cod"], dim_outcome["description"]))
     out_sev = dict(zip(dim_outcome["outc_cod"], dim_outcome["severity_level"]))
@@ -101,6 +103,7 @@ def build_who_notifies(demo, outc, dim_occupation, dim_outcome, fda_date):
     counts["severity_level"] = counts["outc_cod"].map(out_sev).astype("Int32")
     counts["fda_date"] = datetime.strptime(fda_date, "%Y%m%d").date()
 
+    # ordena e ajusta os tipos das colunas numéricas
     result = counts[list(OUTPUT_TYPES)].sort_values(
         ["occupation", "severity_level"], ascending=[True, False]).reset_index(drop=True)
     result["outcome_reports"] = result["outcome_reports"].astype("int64")
@@ -110,6 +113,7 @@ def build_who_notifies(demo, outc, dim_occupation, dim_outcome, fda_date):
 
 # ---------- Execução ----------
 def main():
+    """Lê trusted e dimensões do dia, calcula o produto e grava a partição no refined."""
     fda_date = getResolvedOptions(sys.argv, ["fda_date"])["fda_date"]
     datetime.strptime(fda_date, "%Y%m%d")   # falha cedo se a data vier errada
 
@@ -127,6 +131,7 @@ def main():
         print(f"[{PRODUCT}] {fda_date}: nenhum desfecho no dia; partição limpa")
         return
 
+    # grava a partição do dia no refined e registra no catálogo
     result["year"], result["month"], result["day"] = fda_date[:4], fda_date[4:6], fda_date[6:8]
     wr.s3.to_parquet(
         df=result,

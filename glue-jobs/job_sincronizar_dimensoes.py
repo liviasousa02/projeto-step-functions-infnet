@@ -1,14 +1,9 @@
 # Job Glue (Spark, dentro da VPC): sincronizar dimensões.
 #
-# Fluxo:
-# 1. Lê as 3 tabelas de dimensão do PostgreSQL pela conexão JDBC do Glue.
-# 2. Calcula uma impressão digital (hash SHA-256) do conteúdo completo de cada tabela.
-# 3. Compara com o hash guardado no arquivo de status da execução anterior.
-# 4. Só regrava (sobrescrevendo) as tabelas que mudaram, atualizando o Data Catalog.
-# 5. Grava o arquivo de status, lido depois pela máquina de estados.
-#
-# Idempotência: o status é gravado por último. Se o job falhar no meio, o status
-# anterior continua valendo e a próxima execução regrava o que ficou pendente.
+# Lê as três tabelas de dimensão do PostgreSQL, compara o conteúdo com a execução anterior
+# e regrava só as tabelas que mudaram, atualizando o Data Catalog. O arquivo de status é
+# gravado por último: se o job falhar no meio, o status anterior continua válido e a
+# próxima execução refaz o que ficou pendente.
 
 
 import hashlib
@@ -57,7 +52,7 @@ s3 = boto3.client("s3", region_name=REGION)
 
 
 def read_dimension(table: str):
-    # Lê a tabela do PostgreSQL pela conexão do Glue e devolve um DataFrame.
+    """Lê a tabela do PostgreSQL pela conexão JDBC do Glue e devolve um DataFrame."""
     dyf = glueContext.create_dynamic_frame.from_options(
         connection_type="postgresql",
         connection_options={
@@ -71,8 +66,9 @@ def read_dimension(table: str):
 
 
 def fingerprint(df, key_column: str) -> dict:
-    # Hash do conteúdo completo + métricas simples. As tabelas são pequenas: o cálculo é feito no driver.
-    columns = sorted(df.columns)   # ordem fixa das colunas, independente do banco
+    """Calcula o hash SHA-256 do conteúdo completo da tabela, com nº de linhas e último updated_at."""
+    # Ordem fixa das colunas, independente do banco. As tabelas são pequenas, então o hash é feito no driver.
+    columns = sorted(df.columns)
     row_strings = df.select(
         F.col(key_column).alias("_key"),
         F.concat_ws(
@@ -95,7 +91,7 @@ def fingerprint(df, key_column: str) -> dict:
 
 
 def read_previous_status():
-    # Devolve o status da execução anterior, ou None se ainda não existir.
+    """Devolve o status da execução anterior, ou None se ainda não existir."""
     try:
         obj = s3.get_object(Bucket=BUCKET, Key=STATUS_KEY)
         return json.loads(obj["Body"].read())
@@ -106,7 +102,7 @@ def read_previous_status():
 
 
 def overwrite_table(df, table: str) -> None:
-    # Sobrescreve a cópia no S3 e atualiza a tabela no Data Catalog.
+    """Apaga a cópia antiga no S3, grava a nova em Parquet e atualiza a tabela no Data Catalog."""
     path = f"s3://{BUCKET}/{PREFIX}/{table}/"
     glueContext.purge_s3_path(path, {"retentionPeriod": 0})   # remove os arquivos antigos
 
@@ -125,6 +121,7 @@ def overwrite_table(df, table: str) -> None:
 
 
 # ---------- Execução ----------
+# lê o status anterior, compara o hash de cada dimensão e regrava só as que mudaram
 previous = read_previous_status()
 previous_tables = (previous or {}).get("tables", {})
 
@@ -134,7 +131,7 @@ for table, key_column in TABLES.items():
     info = fingerprint(df, key_column)
 
     if info["row_count"] == 0:
-        # Dimensão vazia é erro de dados, não falha temporária: o job deve falhar.
+        # dimensão vazia é erro de dados, não falha temporária: o job deve falhar
         raise ValueError(f"A dimensão {DB_SCHEMA}.{table} está vazia")
 
     previous_hash = previous_tables.get(table, {}).get("hash")
@@ -148,6 +145,7 @@ for table, key_column in TABLES.items():
     status_tables[table] = info
     df.unpersist()
 
+# grava o status por último, com a data da execução e se alguma dimensão mudou
 status = {
     "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     "first_run": previous is None,

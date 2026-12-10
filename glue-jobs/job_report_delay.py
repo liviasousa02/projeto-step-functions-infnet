@@ -1,21 +1,16 @@
 # Job Glue (Python shell, fora da VPC): produto report_delay (refined).
 #
-# Pergunta de negócio: qual a demora entre o evento e o recebimento pela FDA,
-# por fabricante?
+# Pergunta de negócio: qual a demora entre o evento e o recebimento pela FDA, por fabricante?
 #
-# Parâmetro: --fda_date AAAAMMDD (data do lote)
+# Parâmetro: --fda_date AAAAMMDD (data do lote).
 #
-# Regras (decisões do projeto):
-#  - Demora = fda_dt - event_dt, em dias (recebimento DESTA versão do caso).
-#  - Casos sem event_dt (vazio ou data parcial) não entram no cálculo, mas são
-#    guardados na faixa "no event date", por fabricante.
-#  - Demoras negativas (evento depois do recebimento = erro de dado) não entram no
-#    cálculo e são guardadas na faixa "negative delay".
-#  - Relatos sem fabricante (mfr_sndr vazio) recebem o rótulo
-#    "Direct report / no manufacturer".
-#  - Cada linha: dia · fabricante · faixa de demora, com o número de casos e a soma
-#    das demoras. As faixas somam entre dias; a média de qualquer período é
-#    soma das demoras / casos (só nas faixas com demora válida).
+# A demora é fda_dt menos event_dt, em dias, usando a data de recebimento desta versão do
+# caso. Casos sem event_dt (vazio ou parcial) ficam na faixa "no event date", e demoras
+# negativas (evento depois do recebimento, um erro de dado) ficam na faixa "negative delay";
+# nenhum dos dois entra na soma. Relatos sem fabricante recebem o rótulo "Direct report / no
+# manufacturer". Cada linha traz o dia, o fabricante, a faixa, o número de casos e a soma das
+# demoras. As faixas somam entre dias, e a média de um período é a soma das demoras dividida
+# pelos casos com demora válida.
 #
 # Idempotente: sobrescreve só a partição do dia.
 
@@ -44,6 +39,7 @@ DELAY_BUCKETS = [
 NO_EVENT_DATE = (6, "no event date")
 NEGATIVE_DELAY = (7, "negative delay")
 
+# colunas da saída e seus tipos no catálogo
 OUTPUT_TYPES = {
     "fda_date": "date",
     "manufacturer": "string",
@@ -55,11 +51,13 @@ OUTPUT_TYPES = {
 
 
 def partition_path(bucket, table, fda_date):
+    """Caminho S3 da partição do dia (year=/month=/day=)."""
     return (f"s3://{bucket}/{table}/year={fda_date[:4]}/month={fda_date[4:6]}/"
             f"day={fda_date[6:8]}/")
 
 
 def normalize_manufacturer(value):
+    """Põe o nome do fabricante em maiúsculas e com espaços simples; vazio vira o rótulo de relato direto."""
     if value is None or pd.isna(value):
         return NO_MANUFACTURER
     name = " ".join(str(value).upper().split())
@@ -67,7 +65,7 @@ def normalize_manufacturer(value):
 
 
 def classify(delay):
-    # Devolve (ordem, rótulo) da faixa de uma demora em dias (ou None se não houver data).
+    """Devolve (ordem, rótulo) da faixa de uma demora em dias. Sem data de evento, ou negativa, vai para a faixa própria."""
     if delay is None or pd.isna(delay):
         return NO_EVENT_DATE
     if delay < 0:
@@ -80,12 +78,14 @@ def classify(delay):
 
 # ---------- Cálculo (sem acesso à AWS: testável localmente) ----------
 def build_report_delay(demo, fda_date):
+    """Calcula a demora de cada caso e agrega por fabricante e faixa."""
     df = demo[["primaryid", "mfr_sndr", "event_dt", "fda_dt"]].copy()
     df["manufacturer"] = [normalize_manufacturer(v) for v in df["mfr_sndr"]]
 
+    # demora em dias; fica vazia quando não há event_dt
     event = pd.to_datetime(df["event_dt"], errors="coerce")
     received = pd.to_datetime(df["fda_dt"], errors="coerce")
-    df["delay"] = (received - event).dt.days            # NaN quando não há event_dt
+    df["delay"] = (received - event).dt.days
 
     buckets = [classify(d) for d in df["delay"]]
     df["bucket_order"] = [b[0] for b in buckets]
@@ -93,11 +93,13 @@ def build_report_delay(demo, fda_date):
     # a soma só considera demoras válidas (faixas 1 a 5)
     df["valid_delay"] = df["delay"].where(df["bucket_order"] <= len(DELAY_BUCKETS))
 
+    # casos e soma das demoras por fabricante e faixa
     result = (df.groupby(["manufacturer", "bucket_order", "delay_bucket"])
               .agg(cases=("primaryid", "nunique"),
                    delay_days_sum=("valid_delay", lambda s: s.sum() if s.notna().any() else None))
               .reset_index())
 
+    # ajusta os tipos das colunas numéricas
     result["fda_date"] = datetime.strptime(fda_date, "%Y%m%d").date()
     result["cases"] = result["cases"].astype("int64")
     result["bucket_order"] = result["bucket_order"].astype("int32")
@@ -111,6 +113,7 @@ def build_report_delay(demo, fda_date):
 
 # ---------- Execução ----------
 def main():
+    """Lê a DEMO trusted do dia, calcula as demoras e grava a partição no refined."""
     fda_date = getResolvedOptions(sys.argv, ["fda_date"])["fda_date"]
     datetime.strptime(fda_date, "%Y%m%d")   # falha cedo se a data vier errada
 
@@ -120,10 +123,12 @@ def main():
     result = build_report_delay(demo, fda_date)
 
     if result.empty:
+        # nenhum caso no dia: limpa a partição para não sobrar dado antigo
         wr.s3.delete_objects(path=partition_path(REFINED_BUCKET, PRODUCT, fda_date))
         print(f"[{PRODUCT}] {fda_date}: nenhum caso no dia; partição limpa")
         return
 
+    # grava a partição do dia no refined e registra no catálogo
     result["year"], result["month"], result["day"] = fda_date[:4], fda_date[4:6], fda_date[6:8]
     wr.s3.to_parquet(
         df=result,

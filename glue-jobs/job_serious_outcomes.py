@@ -1,19 +1,15 @@
 # Job Glue (Python shell, fora da VPC): produto serious_outcomes (refined).
 #
-# Pergunta de negócio: quais medicamentos, como suspeito principal, acumulam mais
-# relatos com desfecho grave (óbito, risco de vida, hospitalização), e como isso
-# evolui dia a dia?
+# Pergunta de negócio: quais medicamentos, como suspeito principal, acumulam mais relatos
+# com desfecho grave (óbito, risco de vida, hospitalização), e como isso evolui dia a dia?
 #
-# Parâmetro: --fda_date AAAAMMDD (data do lote)
+# Parâmetro: --fda_date AAAAMMDD (data do lote).
 #
-# Regras (decisões do projeto):
-#  - Desfechos graves: só DE, LT e HO.
-#  - Só o suspeito principal (role_cod = PS).
-#  - Medicamento identificado pelo princípio ativo (prod_ai); quando vier vazio,
-#    usa o nome do medicamento (drugname).
-#  - Cada linha: dia · medicamento · desfecho, com o número de casos distintos.
-#  - Todos os medicamentos são guardados; o ranking fica para quem consulta.
-#  - Uma partição por dia, só com as contagens do dia.
+# Só desfechos graves (DE, LT e HO) e só o suspeito principal (role_cod = PS). O
+# medicamento é identificado pelo princípio ativo (prod_ai); se vier vazio, usa o nome
+# comercial (drugname). Cada linha traz o dia, o medicamento e o desfecho, com o número de
+# casos distintos. Todos os medicamentos são guardados; o ranking fica para quem consulta.
+# A partição do dia guarda só as contagens do dia.
 #
 # Ressalva: notificação espontânea não prova causalidade; os números são indícios.
 #
@@ -35,6 +31,7 @@ PRODUCT = "serious_outcomes"
 SERIOUS_OUTCOMES = ["DE", "LT", "HO"]
 PRIMARY_SUSPECT = "PS"
 
+# colunas da saída e seus tipos no catálogo
 OUTPUT_TYPES = {
     "fda_date": "date",
     "drug_name": "string",
@@ -47,13 +44,14 @@ OUTPUT_TYPES = {
 
 
 def partition_path(bucket, table, fda_date):
+    """Caminho S3 da partição do dia (year=/month=/day=)."""
     return (f"s3://{bucket}/{table}/year={fda_date[:4]}/month={fda_date[4:6]}/"
             f"day={fda_date[6:8]}/")
 
 
 def as_plain_text(df, columns):
-    # Converte o tipo "string" do pandas para texto comum, com nulos como None
-    # (evita erros de versão do pandas no Glue).
+    """Converte as colunas para texto comum, com nulos como None."""
+    # evita erros de versão do pandas no Glue
     df = df.copy()
     for col in columns:
         df[col] = [None if pd.isna(v) else str(v) for v in df[col]]
@@ -61,7 +59,7 @@ def as_plain_text(df, columns):
 
 
 def normalize_name(value):
-    # Maiúsculas e espaços simples, para o mesmo medicamento não aparecer duas vezes.
+    """Põe o nome em maiúsculas e com espaços simples, para o mesmo medicamento não aparecer duas vezes."""
     if value is None:
         return None
     name = " ".join(value.upper().split())
@@ -70,12 +68,13 @@ def normalize_name(value):
 
 # ---------- Cálculo (sem acesso à AWS: testável localmente) ----------
 def build_serious_outcomes(drug, outc, dim_outcome, fda_date):
+    """Conta os casos distintos por medicamento suspeito principal e desfecho grave no dia."""
     drug = as_plain_text(drug[["primaryid", "role_cod", "prod_ai", "drugname"]],
                          ["role_cod", "prod_ai", "drugname"])
     outc = as_plain_text(outc[["primaryid", "outc_cod"]], ["outc_cod"])
     dim_outcome = as_plain_text(dim_outcome, ["outc_cod", "description"])
 
-    # Suspeito principal + nome do medicamento (princípio ativo, senão nome comercial)
+    # suspeito principal, com o nome do medicamento (princípio ativo, senão nome comercial)
     ps = drug[drug["role_cod"] == PRIMARY_SUSPECT].copy()
     ps["prod_ai_norm"] = ps["prod_ai"].map(normalize_name)
     ps["drugname_norm"] = ps["drugname"].map(normalize_name)
@@ -83,9 +82,10 @@ def build_serious_outcomes(drug, outc, dim_outcome, fda_date):
     ps["drug_name"] = ps["prod_ai_norm"].where(ps["prod_ai_norm"].notna(), ps["drugname_norm"])
     ps = ps[ps["drug_name"].notna()]
 
-    # Desfechos graves do caso
+    # só os desfechos graves do caso
     serious = outc[outc["outc_cod"].isin(SERIOUS_OUTCOMES)].drop_duplicates()
 
+    # casos do suspeito principal com desfecho grave, sem repetir o mesmo par caso/medicamento/desfecho
     pairs = (ps[["primaryid", "drug_name", "named_by_drugname"]]
              .merge(serious, on="primaryid", how="inner")
              .drop_duplicates(subset=["primaryid", "drug_name", "outc_cod"]))
@@ -93,11 +93,13 @@ def build_serious_outcomes(drug, outc, dim_outcome, fda_date):
     if pairs.empty:
         return pd.DataFrame(columns=list(OUTPUT_TYPES))
 
+    # contagem de casos distintos e de casos identificados pelo nome comercial
     counts = (pairs.groupby(["drug_name", "outc_cod"])
               .agg(serious_cases=("primaryid", "nunique"),
                    cases_named_by_drugname=("named_by_drugname", "sum"))
               .reset_index())
 
+    # descrição e gravidade vindas da dimensão de desfechos
     out_desc = dict(zip(dim_outcome["outc_cod"], dim_outcome["description"]))
     out_sev = dict(zip(dim_outcome["outc_cod"], dim_outcome["severity_level"]))
     counts["outcome_code"] = counts["outc_cod"]
@@ -114,6 +116,7 @@ def build_serious_outcomes(drug, outc, dim_outcome, fda_date):
 
 # ---------- Execução ----------
 def main():
+    """Lê trusted e dimensão de desfechos do dia, calcula o produto e grava a partição no refined."""
     fda_date = getResolvedOptions(sys.argv, ["fda_date"])["fda_date"]
     datetime.strptime(fda_date, "%Y%m%d")   # falha cedo se a data vier errada
 
@@ -127,10 +130,12 @@ def main():
     result = build_serious_outcomes(drug, outc, dim_outcome, fda_date)
 
     if result.empty:
+        # nenhum desfecho grave no dia: limpa a partição para não sobrar dado antigo
         wr.s3.delete_objects(path=partition_path(REFINED_BUCKET, PRODUCT, fda_date))
         print(f"[{PRODUCT}] {fda_date}: nenhum desfecho grave no dia; partição limpa")
         return
 
+    # grava a partição do dia no refined e registra no catálogo
     result["year"], result["month"], result["day"] = fda_date[:4], fda_date[4:6], fda_date[6:8]
     wr.s3.to_parquet(
         df=result,
