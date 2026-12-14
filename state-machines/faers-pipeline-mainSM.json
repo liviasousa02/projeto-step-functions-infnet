@@ -1,0 +1,175 @@
+{
+  "Comment": "Pipeline principal FAERS: dimensões, trusted e produtos",
+  "StartAt": "ExtrairDataDoLote",
+  "States": {
+    "ExtrairDataDoLote": {
+      "Type": "Pass",
+      "Parameters": {
+        "fda_date.$": "States.ArrayGetItem(States.StringSplit(States.ArrayGetItem(States.StringSplit(States.ArrayGetItem(States.StringSplit($.detail.object.key, '/'), 4), '_'), 1), '.'), 0)"
+      },
+      "ResultPath": "$",
+      "Next": "SincronizarDimensoes"
+    },
+    "SincronizarDimensoes": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "dimensions-changes"
+      },
+      "ResultPath": null,
+      "Next": "Trusted",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarErro"
+        }
+      ]
+    },
+    "Trusted": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "faers_job_trusted",
+        "Arguments": {
+          "--fda_date.$": "$.fda_date"
+        }
+      },
+      "ResultPath": null,
+      "Next": "ResumoQuarentena",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarErro"
+        }
+      ]
+    },
+    "ResumoQuarentena": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "faers-quarantine-summary",
+        "Payload": {
+          "fda_date.$": "$.fda_date"
+        }
+      },
+      "ResultSelector": {
+        "tem_retidos.$": "$.Payload.tem_retidos",
+        "mensagem.$": "$.Payload.mensagem"
+      },
+      "ResultPath": "$.quarentena",
+      "Next": "HaCasosRetidos"
+    },
+    "HaCasosRetidos": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.quarentena.tem_retidos",
+          "BooleanEquals": true,
+          "Next": "AvisarQuarentena"
+        }
+      ],
+      "Default": "Produtos"
+    },
+    "AvisarQuarentena": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:351461788874:faers-pipeline-alertas",
+        "Message.$": "$.quarentena.mensagem"
+      },
+      "ResultPath": null,
+      "Next": "Produtos"
+    },
+    "Produtos": {
+      "Type": "Parallel",
+      "ResultPath": null,
+      "Next": "NotificarSucesso",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarErro"
+        }
+      ],
+      "Branches": [
+        {
+          "StartAt": "WhoNotifies",
+          "States": {
+            "WhoNotifies": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "faers_job_who_notifies",
+                "Arguments": {
+                  "--fda_date.$": "$.fda_date"
+                }
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "SeriousOutcomes",
+          "States": {
+            "SeriousOutcomes": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "faers_job_serious_outcomes",
+                "Arguments": {
+                  "--fda_date.$": "$.fda_date"
+                }
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "ReportDelay",
+          "States": {
+            "ReportDelay": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "faers_job_report_delay",
+                "Arguments": {
+                  "--fda_date.$": "$.fda_date"
+                }
+              },
+              "End": true
+            }
+          }
+        }
+      ]
+    },
+    "NotificarSucesso": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:351461788874:faers-pipeline-alertas",
+        "Message.$": "States.Format('Pipeline concluído para o lote {}', $.fda_date)"
+      },
+      "End": true
+    },
+    "NotificarErro": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:351461788874:faers-pipeline-alertas",
+        "Message": "Falha no pipeline principal. Verifique a execução no Step Functions."
+      },
+      "Next": "FalhaFinal"
+    },
+    "FalhaFinal": {
+      "Type": "Fail"
+    }
+  }
+}

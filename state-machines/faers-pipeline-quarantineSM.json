@@ -1,0 +1,269 @@
+{
+  "Comment": "Reprocessa os casos da quarentena quando as dimensões mudam desde o último reprocessamento",
+  "StartAt": "SincronizarDimensoes",
+  "States": {
+    "SincronizarDimensoes": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "dimensions-changes"
+      },
+      "ResultPath": null,
+      "Next": "ListarQuarentena",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 10,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarErro"
+        }
+      ]
+    },
+    "ListarQuarentena": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "listar_quarentena",
+        "Payload": {}
+      },
+      "ResultSelector": {
+        "dias.$": "$.Payload.dias",
+        "tem_casos.$": "$.Payload.tem_casos",
+        "any_changed.$": "$.Payload.any_changed"
+      },
+      "ResultPath": "$.quarentena",
+      "Next": "HaCasosNaQuarentena",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarErro"
+        }
+      ]
+    },
+    "HaCasosNaQuarentena": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.quarentena.tem_casos",
+          "BooleanEquals": true,
+          "Next": "DimensoesMudaram"
+        }
+      ],
+      "Default": "NotificarQuarentenaVazia"
+    },
+    "DimensoesMudaram": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.quarentena.any_changed",
+          "BooleanEquals": true,
+          "Next": "ReprocessarDias"
+        }
+      ],
+      "Default": "NotificarSemMudanca"
+    },
+    "ReprocessarDias": {
+      "Type": "Map",
+      "ItemsPath": "$.quarentena.dias",
+      "MaxConcurrency": 1,
+      "ItemSelector": {
+        "fda_date.$": "$$.Map.Item.Value"
+      },
+      "ResultPath": null,
+      "Next": "MarcarReprocessamento",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarErro"
+        }
+      ],
+      "Iterator": {
+        "StartAt": "Trusted",
+        "States": {
+          "Trusted": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::glue:startJobRun.sync",
+            "Parameters": {
+              "JobName": "faers_job_trusted",
+              "Arguments": {
+                "--fda_date.$": "$.fda_date"
+              }
+            },
+            "ResultPath": null,
+            "Next": "Produtos",
+            "Retry": [
+              {
+                "ErrorEquals": [
+                  "Glue.ConcurrentRunsExceededException"
+                ],
+                "IntervalSeconds": 30,
+                "MaxAttempts": 10,
+                "BackoffRate": 2
+              }
+            ]
+          },
+          "Produtos": {
+            "Type": "Parallel",
+            "ResultPath": null,
+            "End": true,
+            "Branches": [
+              {
+                "StartAt": "WhoNotifies",
+                "States": {
+                  "WhoNotifies": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                    "Parameters": {
+                      "JobName": "faers_job_who_notifies",
+                      "Arguments": {
+                        "--fda_date.$": "$.fda_date"
+                      }
+                    },
+                    "Retry": [
+                      {
+                        "ErrorEquals": [
+                          "Glue.ConcurrentRunsExceededException"
+                        ],
+                        "IntervalSeconds": 30,
+                        "MaxAttempts": 10,
+                        "BackoffRate": 2
+                      }
+                    ],
+                    "End": true
+                  }
+                }
+              },
+              {
+                "StartAt": "SeriousOutcomes",
+                "States": {
+                  "SeriousOutcomes": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                    "Parameters": {
+                      "JobName": "faers_job_serious_outcomes",
+                      "Arguments": {
+                        "--fda_date.$": "$.fda_date"
+                      }
+                    },
+                    "End": true,
+                    "Retry": [
+                      {
+                        "ErrorEquals": [
+                          "Glue.ConcurrentRunsExceededException"
+                        ],
+                        "IntervalSeconds": 30,
+                        "MaxAttempts": 10,
+                        "BackoffRate": 2
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "StartAt": "ReportDelay",
+                "States": {
+                  "ReportDelay": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                    "Parameters": {
+                      "JobName": "faers_job_report_delay",
+                      "Arguments": {
+                        "--fda_date.$": "$.fda_date"
+                      }
+                    },
+                    "End": true,
+                    "Retry": [
+                      {
+                        "ErrorEquals": [
+                          "Glue.ConcurrentRunsExceededException"
+                        ],
+                        "IntervalSeconds": 30,
+                        "MaxAttempts": 10,
+                        "BackoffRate": 2
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "MarcarReprocessamento": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "marcar_reprocessamento",
+        "Payload": {}
+      },
+      "ResultPath": null,
+      "Next": "NotificarSucesso",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarErro"
+        }
+      ]
+    },
+    "NotificarQuarentenaVazia": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:351461788874:faers-pipeline-alertas",
+        "Message": "Quarentena vazia. Nada a reprocessar."
+      },
+      "End": true
+    },
+    "NotificarSemMudanca": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:351461788874:faers-pipeline-alertas",
+        "Message": "Dimensões sem mudança desde o último reprocessamento. Casos retidos continuam na quarentena."
+      },
+      "End": true
+    },
+    "NotificarSucesso": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:351461788874:faers-pipeline-alertas",
+        "Message": "Reprocessamento da quarentena concluído."
+      },
+      "End": true
+    },
+    "NotificarErro": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:351461788874:faers-pipeline-alertas",
+        "Message": "Falha no reprocessamento da quarentena. Verifique a execução no Step Functions."
+      },
+      "Next": "FalhaFinal"
+    },
+    "FalhaFinal": {
+      "Type": "Fail"
+    }
+  }
+}
