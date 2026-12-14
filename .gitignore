@@ -1,0 +1,15 @@
+# Scripts antigos, substituídos pela pasta simulacao/
+ler_arquivo_ascii.ipynb
+gerar_arquivos_simulacao.py
+
+/__pycache__
+
+.env
+# Arquivos gerados pela simulação (recorte e chegadas diárias)
+simulacao/faers_recorte_20260901_20260914/
+simulacao/faers_simulacao/
+faers_ascii_2026q3/
+faers_carga_inicial/
+faers_recorte_2026_09/
+faers_recorte_20260901_20260914/
+faers_simulacao/
